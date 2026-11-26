@@ -23,7 +23,7 @@ from .exceptions import (
     ThreemaRateLimitError,
     ThreemaSendError,
 )
-from .keys import derive_public_key
+from .keys import parse_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,7 +94,12 @@ class ThreemaGatewayClient:
             raise ValueError("max_retries must not be negative")
         self.gateway_id = gateway_id
         self.api_secret = api_secret
-        self.private_key = private_key
+        # An empty key (e.g. an unset optional config field) means simple mode.
+        self._private_key = (
+            nacl.public.PrivateKey(parse_key(private_key, "Private key"))
+            if private_key
+            else None
+        )
         self._session = session
         self._owns_session = session is None
         self._max_retries = max_retries
@@ -117,11 +122,18 @@ class ThreemaGatewayClient:
             await self._session.close()
 
     @property
-    def public_key(self) -> str | None:
-        """Return the hex-encoded public key, or None without a private key."""
-        if self.private_key is None:
+    def private_key(self) -> str | None:
+        """Return the hex-encoded private key, or None in simple mode."""
+        if self._private_key is None:
             return None
-        return derive_public_key(self.private_key)
+        return self._private_key.encode().hex()
+
+    @property
+    def public_key(self) -> str | None:
+        """Return the hex-encoded public key, or None in simple mode."""
+        if self._private_key is None:
+            return None
+        return self._private_key.public_key.encode().hex()
 
     @property
     def _client_session(self) -> aiohttp.ClientSession:
@@ -265,7 +277,10 @@ class ThreemaGatewayClient:
             )
 
         try:
-            return nacl.public.PublicKey(bytes.fromhex(key_hex.strip()))
+            # Only the trailing newline of the response body is stripped.
+            return nacl.public.PublicKey(
+                parse_key(key_hex.rstrip("\r\n"), "Public key")
+            )
         except ValueError as err:
             raise ThreemaSendError(
                 f"Malformed public key received for {recipient_id}: {err}"
@@ -278,15 +293,14 @@ class ThreemaGatewayClient:
 
         Returns (nonce, ciphertext) as raw bytes.
         """
-        assert self.private_key is not None
+        assert self._private_key is not None
         text_bytes = text.encode("utf-8")
         padding_length = os.urandom(1)[0] or 255
         padding = bytes([padding_length] * padding_length)
         plaintext = bytes([_MSG_TYPE_TEXT]) + text_bytes + padding
 
-        private_key = nacl.public.PrivateKey(bytes.fromhex(self.private_key))
         nonce = nacl.utils.random(nacl.public.Box.NONCE_SIZE)
-        box = nacl.public.Box(private_key, recipient_public_key)
+        box = nacl.public.Box(self._private_key, recipient_public_key)
         encrypted = box.encrypt(plaintext, nonce)
         return encrypted.nonce, encrypted.ciphertext
 
@@ -302,7 +316,7 @@ class ThreemaGatewayClient:
         ThreemaRateLimitError if the Gateway's rate limit was hit.
         """
         try:
-            if self.private_key:
+            if self._private_key is not None:
                 _LOGGER.debug("Sending E2E encrypted message to %s", recipient_id)
                 recipient_pub_key = await self._fetch_recipient_public_key(recipient_id)
                 nonce, ciphertext = self._build_encrypted_message(

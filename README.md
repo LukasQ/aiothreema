@@ -39,6 +39,8 @@ async with ThreemaGatewayClient(
     await client.send_text_message("ABCD1234", "Hello, encrypted!")
 ```
 
+The private key must be exactly 64 hex characters (no surrounding whitespace); otherwise the constructor raises `ValueError`. An empty string is treated like `None` and selects simple mode.
+
 ### Generating a key pair
 
 ```python
@@ -127,18 +129,18 @@ pytest --cov=aiothreema
 - **0.3.0** — `public_key` property on the client; Threema ID QR codes
   (`generate_qr_code()`, `qr_code_payload()`) for verifying a gateway's public key
 
-#### Next
-- **Strict key validation** — reject private/public keys that aren't exactly
-  64 hex characters with a clear error; `bytes.fromhex()` tolerates whitespace,
-  so padded keys currently fail later with an unhelpful message
-- **Test suite: assert real request payloads** — check endpoint URLs and form
-  fields (`from`, `secret`, `to`, `text`) instead of only `assert_awaited_once()`;
-  for end-to-end messages, decrypt `nonce`/`box` with the recipient's key and
-  assert the plaintext
+#### Unreleased
+- **Strict key validation** — private and public keys must be exactly 64 hex
+  characters; malformed private keys raise `ValueError` in the constructor,
+  malformed public keys from the Gateway raise `ThreemaSendError`
+- **Test suite asserts real request payloads** — endpoint URLs, form fields,
+  and decrypted E2E plaintext including the padding format
 
-#### Planned
+#### Next
 - **Incoming messages** — verify and decrypt Gateway callback (webhook)
   requests, including MAC check, and expose typed message objects
+
+#### Planned
 - **Images and files** — blob upload and end-to-end encrypted file messages
 - **Receive Messages** — Duplex communication. Not only send, but also receive messages which trigger something. (did one just say HoomeAssistant-augmented Threema Bot?)
 - **Delivery receipts** — parse delivery/read receipts from callbacks *(suggested)*

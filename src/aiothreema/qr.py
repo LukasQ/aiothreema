@@ -8,8 +8,9 @@ from typing import Literal
 
 import segno
 
+from .keys import parse_key
+
 _THREEMA_ID = re.compile(r"[A-Z0-9*][A-Z0-9]{7}")
-_PUBLIC_KEY = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def qr_code_payload(threema_id: str, public_key: str) -> str:
@@ -20,9 +21,7 @@ def qr_code_payload(threema_id: str, public_key: str) -> str:
     """
     if not _THREEMA_ID.fullmatch(threema_id):
         raise ValueError(f"Invalid Threema ID: {threema_id!r}")
-    if not _PUBLIC_KEY.fullmatch(public_key):
-        raise ValueError("Public key must be 64 hex characters")
-    return f"3mid:{threema_id},{public_key.lower()}"
+    return f"3mid:{threema_id},{parse_key(public_key, 'Public key').hex()}"
 
 
 def generate_qr_code(

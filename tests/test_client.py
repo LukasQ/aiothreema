@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock
@@ -259,22 +260,135 @@ async def test_send_e2e_success() -> None:
     message_id = await client.send_text_message("ABCD1234", "Hello E2E!")
 
     assert message_id == "msg456"
-    session.get.assert_awaited_once()
+    session.get.assert_awaited_once_with(
+        "https://msgapi.threema.ch/pubkeys/ABCD1234",
+        params={"from": MOCK_GATEWAY_ID, "secret": MOCK_API_SECRET},
+    )
     session.post.assert_awaited_once()
+    (url,), kwargs = session.post.call_args
+    assert url == "https://msgapi.threema.ch/send_e2e"
+    assert kwargs.keys() == {"data"}
+    data = kwargs["data"]
+    assert data.keys() == {"from", "to", "secret", "nonce", "box"}
+    assert data["from"] == MOCK_GATEWAY_ID
+    assert data["to"] == "ABCD1234"
+    assert data["secret"] == MOCK_API_SECRET
 
-    # Decrypt the posted payload and verify it round-trips to the original text.
-    _, kwargs = session.post.call_args
-    nonce = bytes.fromhex(kwargs["data"]["nonce"])
-    box_bytes = bytes.fromhex(kwargs["data"]["box"])
+    text = _decrypt_text_message(data, sender_hex, recipient_priv)
+    assert text == "Hello E2E!"
+
+
+def _decrypt_text_message(
+    data: dict[str, str], sender_hex: str, recipient_priv: nacl.public.PrivateKey
+) -> str:
+    """Decrypt a posted /send_e2e payload as the recipient, checking its format."""
+    nonce = bytes.fromhex(data["nonce"])
+    box_bytes = bytes.fromhex(data["box"])
+    assert len(nonce) == nacl.public.Box.NONCE_SIZE
     sender_pub = nacl.public.PrivateKey(bytes.fromhex(sender_hex)).public_key
-    decrypt_box = nacl.public.Box(recipient_priv, sender_pub)
-    plaintext = decrypt_box.decrypt(box_bytes, nonce)
+    plaintext = nacl.public.Box(recipient_priv, sender_pub).decrypt(box_bytes, nonce)
 
-    msg_type = plaintext[0]
-    assert msg_type == 0x01
+    assert plaintext[0] == 0x01  # text message
+    # PKCS#7-style padding: 1-255 bytes, each holding the padding length.
     padding_length = plaintext[-1]
-    text_bytes = plaintext[1:-padding_length]
-    assert text_bytes.decode("utf-8") == "Hello E2E!"
+    assert 1 <= padding_length <= 255
+    assert plaintext[-padding_length:] == bytes([padding_length]) * padding_length
+    return plaintext[1:-padding_length].decode("utf-8")
+
+
+async def test_send_e2e_unicode_text() -> None:
+    """Test non-ASCII text is UTF-8 encoded inside the encrypted box."""
+    sender_hex, recipient_priv = _e2e_keys()
+    session = MagicMock()
+    session.get = AsyncMock(
+        return_value=_make_resp(200, bytes(recipient_priv.public_key).hex() + "\n")
+    )
+    session.post = AsyncMock(return_value=_make_resp(200, "msg789"))
+    client = ThreemaGatewayClient(
+        MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=sender_hex, session=session
+    )
+    text = "Tür offen 🚪 — Grüße"
+    await client.send_text_message("ABCD1234", text)
+    _, kwargs = session.post.call_args
+    assert _decrypt_text_message(kwargs["data"], sender_hex, recipient_priv) == text
+
+
+async def test_send_e2e_nonce_is_fresh() -> None:
+    """Test every message is encrypted with a new nonce."""
+    sender_hex, recipient_priv = _e2e_keys()
+    session = MagicMock()
+    session.get = AsyncMock(
+        return_value=_make_resp(200, bytes(recipient_priv.public_key).hex())
+    )
+    session.post = AsyncMock(return_value=_make_resp(200, "msg"))
+    client = ThreemaGatewayClient(
+        MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=sender_hex, session=session
+    )
+    await client.send_text_message("ABCD1234", "same")
+    await client.send_text_message("ABCD1234", "same")
+    first, second = (call.kwargs["data"] for call in session.post.await_args_list)
+    assert first["nonce"] != second["nonce"]
+    assert first["box"] != second["box"]
+
+
+async def test_send_e2e_pubkey_padded_with_whitespace() -> None:
+    """Test a pubkey response with stray whitespace is rejected, not decoded."""
+    sender_hex, recipient_priv = _e2e_keys()
+    session = MagicMock()
+    session.get = AsyncMock(
+        return_value=_make_resp(200, " " + bytes(recipient_priv.public_key).hex())
+    )
+    client = ThreemaGatewayClient(
+        MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=sender_hex, session=session
+    )
+    with pytest.raises(ThreemaSendError, match="Malformed public key"):
+        await client.send_text_message("ABCD1234", "Hello E2E!")
+    session.post.assert_not_called()
+
+
+# ── private key validation ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda key: f" {key}",
+        lambda key: f"{key}\n",
+        lambda key: key[:-2],
+        lambda key: key + "00",
+        lambda key: "g" + key[1:],
+    ],
+    ids=["leading_space", "trailing_newline", "short", "long", "not_hex"],
+)
+def test_malformed_private_key_rejected(transform: Callable[[str], str]) -> None:
+    """Test the constructor rejects a private key that isn't 64 hex characters."""
+    sender_hex, _ = _e2e_keys()
+    with pytest.raises(ValueError, match="Private key must be exactly 64 hex"):
+        ThreemaGatewayClient(
+            MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=transform(sender_hex)
+        )
+
+
+@pytest.mark.parametrize("private_key", [None, ""], ids=["none", "empty"])
+async def test_no_private_key_uses_simple_mode(private_key: str | None) -> None:
+    """Test a missing or empty private key selects simple mode."""
+    session = _make_session(post_resp=_make_resp(200, "msg123"))
+    client = ThreemaGatewayClient(
+        MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=private_key, session=session
+    )
+    assert client.private_key is None
+    assert client.public_key is None
+    await client.send_text_message("ABCD1234", "Hello!")
+    assert session.post.call_args.args == ("https://msgapi.threema.ch/send_simple",)
+
+
+def test_private_key_normalized_to_lowercase() -> None:
+    """Test an uppercase private key is accepted and exposed in lowercase."""
+    sender_hex, _ = _e2e_keys()
+    client = ThreemaGatewayClient(
+        MOCK_GATEWAY_ID, MOCK_API_SECRET, private_key=sender_hex.upper()
+    )
+    assert client.private_key == sender_hex
 
 
 async def test_send_e2e_pubkey_not_found() -> None:
